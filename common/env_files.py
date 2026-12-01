@@ -1,6 +1,6 @@
 """localization_bringup の環境（param/<env>/ のフォルダ）を読む・写して書き換える（コンテナ test 内）.
 
-  param/<env>/env.yaml          launch が読む（use_sim_time・nodes・static_tfs）
+  param/<env>/env.yaml          launch が読む（use_sim_time・nodes・static_tfs・remappings）
   param/<env>/<ノード名>.yaml   そのノードのパラメータ（ekf_localizer・pcl_localization・whill_odometry）
 書いていない項目と、yaml の無いノードは、そのノードのコードの既定値になる（2026-11-11、dev_log.md の 84）。
 """
@@ -28,6 +28,18 @@ def _load(path):
 def load_env(env):
     """env.yaml の内容（無ければ {}）."""
     return _load(os.path.join(env_dir(env), 'env.yaml')) or {}
+
+
+def topic(env, node, name, default=None):
+    """ノードがコードの名前 name で購読・配信するトピック：env.yaml の remappings.<node>.<name>（無ければ default）.
+
+    launch の既定の付け替え（DEFAULT_REMAPPINGS）は見ないので、env.yaml に書いていないものは default を渡す。
+    default も無ければエラー。
+    """
+    value = ((load_env(env).get('remappings') or {}).get(node) or {}).get(name, default)
+    if value is None:
+        raise KeyError(f'remappings.{node}.{name} is not in {env_dir(env)}/env.yaml')
+    return value
 
 
 def node_params(env, node):

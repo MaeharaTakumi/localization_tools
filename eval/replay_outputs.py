@@ -7,7 +7,7 @@
 出力は入力と同じ側の tune/<試行名>（bag_paths.tune_dir）。ROS_DOMAIN_ID=99 で動かす（動いている推定・Gazebo・MATLAB とは混ざらない）。
   Gazebo：環境 param/gazebo/ の写し（/tmp/replay_env_<試行名>/。/tf_static が流れないので URDF と同じ取付を static_tfs に書く）で起動し、
           録画の /clock・点群・オドメトリ・joint_states（IN_TOPICS）を頭から最後まで流す。
-  実機  ：環境（param/<env>/）の写し（use_sim_time: true）で起動し、点群とオドメトリ（whill_odometry の motor_speed）を
+  実機  ：環境（param/<env>/）の写し（use_sim_time: true）で起動し、点群とオドメトリ（whill_odometry の motor_speed。トピックは env.yaml の remappings）を
           --clock で流す。RATE（環境変数、既定 1.0）で再生の速さを変えられる。
   起動・録画・再生・停止の流れは launch_and_play の 1 つ。ノードが再生の途中で落ちた回はエラーにする。
 PARAMS（環境変数、JSON）でノードのパラメータを上書きする（{ノード名: {パラメータ: 値}}。ノードは ekf_localizer・pcl_localization・
@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # localizat
 sys.path[:0] = [os.path.join(ROOT, d) for d in ('common', 'eval')]
 from bag_io import phases_of  # noqa: E402
 from bag_paths import source_of, tune_dir  # noqa: E402
-from env_files import make_env, node_params  # noqa: E402
+from env_files import make_env, topic  # noqa: E402
 from gazebo_model import URDF_TFS  # noqa: E402
 
 # 録る出力（推定の姿勢は /tf の map -> base。/ekf_pose は 2026-11-13 から録らない）
@@ -142,7 +142,9 @@ def replay_real(in_bag, name, env_name, map_path):
     params = params_from_env()
     env_values = {'use_sim_time': True, **(params.pop('__env__', None) or {})}
     env = make_env(env_name, f'/tmp/replay_env_{name}', env_values, params)
-    inputs = ['/velodyne_points', node_params(env, 'whill_odometry')['input_topic_name']]
+    # 点群と、whill_odometry が購読する車椅子の motor_speed_ts（env.yaml の remappings）
+    inputs = [topic(env, 'pcl_localization', 'velodyne_points', '/velodyne_points'),
+              topic(env, 'whill_odometry', 'motor_speed_ts')]
     rate = float(os.environ.get('RATE', '1.0'))
 
     def play():
