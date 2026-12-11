@@ -37,6 +37,9 @@ ROOT = os.path.dirname(HERE)   # localization_tools
 
 MANUAL = 'manual'   # 速度指令を送らない（手で動かす）。動きのファイルには書かない
 MANUAL_DESCRIPTION = '手で動かして録画（速度指令は送らない。Enter か Ctrl-C で終える。実機用）'
+RAMP_DIRECTIONS = ('up', 'down')   # ランプの区間の向き：up は 0 から指令の値へ、down は指令の値から 0 へ
+HEADING_SETTLE = 2.0   # 向きを合わせる終わりのランプ（heading）：指令が区間の w に届いてから、応答が落ち着いたとみなすまで [s]
+HEADING_CMD_TOL = 1e-3   # 向きを合わせる終わりのランプ：指令が区間の w に届いたとみなす差 [rad/s]
 
 
 def load_yaml(path):
@@ -78,13 +81,23 @@ def expand(segments, i=None):
 
 
 def resolve(s, lim):
-    """区間を {name, label, v, w, w_func, end: (種類, 値), expected} にする（速さは絶対値 m/s・rad/s）."""
+    """区間を {name, label, v, w, w_func, ramp, end: (種類, 値), expected} にする（速さは絶対値 m/s・rad/s）.
+
+    入力：s 動きのファイルの区間 1 つ（dict）、lim 上限（config の limits）
+    出力：区間（dict）。ramp は None か 'up'・'down'（time の間、v・w を 5 次の多項式で 0 から・0 へ変える）。
+      heading [deg] のある ramp: down は、走り出してからの向きの変化の合計が heading で止まるようにランプを始める
+      （end は ('heading', [rad])、ramp_time はランプの時間）
+    """
     def frac(x, key):
         if abs(x) > 1.0 + 1e-9:
             raise ValueError(f'{key} は上限に対する割合（-1〜1）: {x}（区間 {s}）')
         return x
 
-    seg = {'name': s.get('name', ''), 'label': s.get('label'), 'v': 0.0, 'w': 0.0, 'w_func': None}
+    seg = {'name': s.get('name', ''), 'label': s.get('label'), 'v': 0.0, 'w': 0.0, 'w_func': None, 'ramp': s.get('ramp')}
+    if seg['ramp'] is not None and (seg['ramp'] not in RAMP_DIRECTIONS or 'time' not in s):
+        raise ValueError(f'ramp は {"・".join(RAMP_DIRECTIONS)} のどれかで、終わりは time にする（区間 {s}）')
+    if 'heading' in s and (seg['ramp'] != 'down' or float(s['heading']) * float(s.get('w', 0.0)) <= 0):
+        raise ValueError(f'heading は ramp: down の区間だけで、符号は w と同じにする（区間 {s}）')
     if 'stop' in s:
         seg['name'] = seg['name'] or (f"stop {seg['label']}" if seg['label'] else 'stop')
         seg['end'] = ('time', float(s['stop']))
@@ -118,7 +131,11 @@ def resolve(s, lim):
         fv = frac(float(s.get('v', 0.0)), 'v')
         v = fv * (lim['v_max'] if fv >= 0 else lim['v_reverse_max'])
     seg.update(v=v, w=w)
-    if 'time' in s:
+    if 'heading' in s:
+        seg['end'] = ('heading', math.radians(float(s['heading'])))
+        seg['ramp_time'] = float(s['time'])
+        seg['expected'] = float(s['time'])   # ランプだけの時間（その前に w で回る時間は向きで決まる）
+    elif 'time' in s:
         seg['end'] = ('time', float(s['time']))
         seg['expected'] = float(s['time'])
     elif 'yaw' in s:
@@ -143,8 +160,86 @@ def build(cfg, profiles, name):
     return [resolve(s, cfg['limits']) for s in expand(profiles[name]['segments'])]
 
 
-def omega_at(seg, t):
-    return seg['w_func'](t) if seg['w_func'] else seg['w']
+def smooth_step(x):
+    """5 次の多項式 10x³ − 15x⁴ + 6x⁵（x = 0 で 0、1 で 1。両端で傾き・2 階微分が 0）.
+
+    入力：x 0〜1 の割合（範囲の外は端の値にそろえる）
+    出力：0〜1 の倍率
+    """
+    x = min(max(x, 0.0), 1.0)
+    return x ** 3 * (10 - 15 * x + 6 * x * x)
+
+
+def command_at(seg, t):
+    """区間の開始から t 秒の指令.
+
+    入力：seg 区間（resolve の出力）、t 区間の開始からの時間 [s]
+    出力：(v [m/s], omega [rad/s])。ランプの区間は v・omega に smooth_step(t / time)（down は 1 − t / time）を掛ける
+    """
+    v, w = seg['v'], seg['w_func'](t) if seg['w_func'] else seg['w']
+    if seg['ramp'] is None:
+        return v, w
+    x = t / seg['expected']
+    k = smooth_step(x if seg['ramp'] == 'up' else 1.0 - x)
+    return k * v, k * w
+
+
+class HeadingRamp:
+    """向きを合わせる終わりのランプ（heading のある ramp: down の区間）の指令.
+
+    w で回り、ランプに入ってから止まるまでに回る角度の見込み g x |w| x (ramp_time / 2 + response_time) が、heading までの
+    残りに届いたら、ramp_time 秒で u_ref (10s³ − 15s⁴ + 6s⁵)（s = 1 − 経過 / ramp_time）で 0 へ下げる
+    （g x |w| x ramp_time / 2 はランプの指令の積分 x 倍率、g x |w| x response_time は応答の遅れの分で、指令が 0 になった後に回る）。
+    倍率 g は、走り出してからの omega の指令の積分 C と向きの変化 θ の記録（track）から、
+      基準 = 指令が w に届いてから HEADING_SETTLE 秒後（応答が落ち着いた定速の始め）、g = (θ − θ_基準) / (C − C_基準)
+    で求める（長い区間の比なので角速度のばらつきに強く、走り出しで動かなかった分も入らない）。
+    応答の遅れ response_time は姿勢からは分けられない（走り出しで動かなかった分と同じに見える）ので、設定で与える。
+    """
+
+    def __init__(self, seg, response_time):
+        self.seg = seg
+        self.response_time = response_time   # 車椅子の応答の遅れ（1 次遅れの時定数 + 姿勢の遅れ）[s]
+        self.ref = None     # 基準の (C, θ)
+        self.start = None   # ランプを始めた時刻（区間の開始から [s]）
+
+    def find_ref(self, track):
+        """track から基準（指令が w に届いてから HEADING_SETTLE 秒後の最初の記録）の (C, θ) を探す（無ければ None）."""
+        reached = next((r[0] for r in track if abs(r[3] - self.seg['w']) <= HEADING_CMD_TOL), None)
+        if reached is None:
+            return None
+        return next(((r[1], r[2]) for r in track if r[0] >= reached + HEADING_SETTLE), None)
+
+    def __call__(self, t, track):
+        """入力：t 区間の開始からの時間 [s]、track 走り出してからの記録 [(時刻, C, θ, 送った omega の指令)]
+        出力：(v [m/s], omega の指令 [rad/s], 区間が終わったか)
+        """
+        s, ramp_time = self.seg, self.seg['ramp_time']
+        if self.start is None:
+            self.ref = self.ref or self.find_ref(track)
+            _, c_now, th_now, _ = track[-1]
+            if self.ref is not None and abs(c_now - self.ref[0]) > 0:
+                g = (th_now - self.ref[1]) / (c_now - self.ref[0])
+                excess = (g * abs(s['w']) * (ramp_time / 2 + self.response_time)
+                          - (s['end'][1] - th_now) * math.copysign(1.0, s['w']))
+                if excess >= 0:   # 届いた。行き過ぎた分（1 周期の刻みの分）だけランプを早く始めたことにする
+                    self.start = t - excess / (g * abs(s['w']))
+        if self.start is None:
+            return s['v'], s['w'], False
+        x = (t - self.start) / ramp_time
+        k = smooth_step(1.0 - x)
+        return k * s['v'], k * s['w'], x >= 1.0
+
+
+def commander(seg, response_time):
+    """区間の指令を返す関数を作る.
+
+    入力：seg 区間（resolve の出力）、response_time 応答の遅れ [s]（config の heading_response_time。heading の区間だけが使う）
+    出力：f(t, track) -> (v, omega の指令, 区間が終わったか)。t は区間の開始からの時間 [s]、track は走り出してからの記録
+      [(時刻, omega の指令の積分, 向きの変化, 送った omega の指令)]（heading の区間だけが使い、終わりを決める）
+    """
+    if seg['end'][0] == 'heading':
+        return HeadingRamp(seg, response_time)
+    return lambda t, track: (*command_at(seg, t), False)
 
 
 # ---------------------------------------------------------------------------
@@ -152,14 +247,21 @@ def omega_at(seg, t):
 # ---------------------------------------------------------------------------
 
 def simulate(segs, w_scale, dt=0.01):
-    """出発時の姿勢を原点・x 軸前向きとした一輪車モデル（omega は w_scale 倍）。(区間ごとの要約, 軌跡)."""
+    """出発時の姿勢を原点・x 軸前向きとした一輪車モデル（omega は w_scale 倍、遅れなし）。(区間ごとの要約, 軌跡)."""
     x = y = yaw = 0.0
     pts = [(0.0, 0.0)]
     rows = []
+    t_all = commanded = w_cmd = 0.0   # 走り出してからの時間・omega の指令の積分・直前の omega の指令
+    track = []   # 走り出してからの記録（heading の区間が使う）
     for s in segs:
         kind, target = s['end']
         t = dyaw = dist = 0.0
+        cmd = commander(s, 0.0)   # 計画のモデルには遅れが無い
         while True:
+            track.append((t_all, commanded, yaw, w_cmd))   # yaw は走り出してからの向きの変化
+            v, w_cmd, done = cmd(t, track)
+            if done:
+                break
             if kind == 'time' and t >= target - 1e-9:
                 break
             if kind == 'yaw' and abs(dyaw) >= abs(target):
@@ -168,12 +270,14 @@ def simulate(segs, w_scale, dt=0.01):
                 break
             if t > 600:
                 raise RuntimeError(f'区間 {s["name"]} が終わらない')
-            w = omega_at(s, t) * w_scale
-            x += s['v'] * dt * math.cos(yaw + 0.5 * w * dt)
-            y += s['v'] * dt * math.sin(yaw + 0.5 * w * dt)
+            w = w_cmd * w_scale
+            commanded += w_cmd * dt
+            t_all += dt
+            x += v * dt * math.cos(yaw + 0.5 * w * dt)
+            y += v * dt * math.sin(yaw + 0.5 * w * dt)
             yaw += w * dt
             dyaw += w * dt
-            dist += abs(s['v']) * dt
+            dist += abs(v) * dt
             t += dt
             pts.append((x, y))
         rows.append((s, t, x, y, math.degrees(yaw)))
@@ -186,8 +290,10 @@ def plan_report(cfg, segs, name):
              f"omega {cfg['limits']['w_max']} rad/s）"]
     for s, t, x, y, yaw in rows:
         kind, target = s['end']
-        end = {'time': f'{target:.1f} s', 'yaw': f'{math.degrees(target):+.0f} deg', 'distance': f'{target:.2f} m'}[kind]
+        end = {'time': f'{target:.1f} s', 'yaw': f'{math.degrees(target):+.0f} deg', 'distance': f'{target:.2f} m',
+               'heading': f'total {math.degrees(target):+.0f} deg'}[kind]
         w = f"slalom ±{s['slalom'][0]:.2f}" if s.get('slalom') else f"{s['w']:+.2f}"
+        w = f"ramp {s['ramp']} {w}" if s['ramp'] else w
         lines.append(f"  {s['name']:<20} v {s['v']:+.2f} m/s  w {w:>12} rad/s  until {end:<9} "
                      f"({t:5.1f} s) -> 前 {x:+5.2f} m, 左 {y:+5.2f} m, 向き {yaw:+6.0f} deg")
     total = sum(r[1] for r in rows)
@@ -408,7 +514,11 @@ def run(cfg, segs, name, args):
                 rclpy.spin_once(node, timeout_sec=0.02)
             if stale() > cfg['feedback_timeout']:
                 raise RuntimeError(f"姿勢（{fb_name}）が {stale():.1f} s 更新されていない")
+        turned = commanded = 0.0   # 走り出してからの向きの変化・omega の指令の積分 [rad]（heading の区間が使う）
+        w_sent, t_sent = 0.0, node.now()   # 最後に送った omega の指令とその時刻
+        track = []   # 走り出してからの記録 [(時刻, commanded, turned, w_sent)]（heading の区間が使う）
         for s in segs:
+            cmd = commander(s, float(cfg['heading_response_time']))
             t0 = node.now()
             m0 = _time.monotonic()          # 区間の打ち切りは壁時計でも測る
             last_now, last_now_mono = t0, m0   # 時計（sim time）が止まっていないか
@@ -429,9 +539,17 @@ def run(cfg, segs, name, args):
                 elif mono - last_now_mono > 1.0:
                     raise RuntimeError('時計（/clock）が 1 s 進んでいない（Gazebo が止まった）')
                 if node.pose is not prev and node.pose is not None:
-                    dyaw += math.atan2(math.sin(node.pose[2] - prev[2]), math.cos(node.pose[2] - prev[2]))
+                    d = math.atan2(math.sin(node.pose[2] - prev[2]), math.cos(node.pose[2] - prev[2]))
+                    dyaw += d
+                    turned += d
                     dist += math.hypot(node.pose[0] - prev[0], node.pose[1] - prev[1])
                     prev = node.pose
+                commanded += w_sent * (now - t_sent)
+                t_sent = now
+                track.append((now, commanded, turned, w_sent))
+                v_cmd, w_cmd, done = cmd(el, track)
+                if done:
+                    break
                 if kind == 'time' and el >= target:
                     break
                 if kind == 'yaw' and abs(dyaw) >= abs(target):
@@ -444,7 +562,8 @@ def run(cfg, segs, name, args):
                     raise RuntimeError('ジョイスティックが倒された（手での操作）')
                 if el > cfg['max_segment_time'] or mono - m0 > cfg['max_segment_time']:
                     raise RuntimeError(f"区間 {s['name']} が {cfg['max_segment_time']} s で終わらない")
-                node.send(s['v'], omega_at(s, el))
+                node.send(v_cmd, w_cmd)
+                w_sent = w_cmd
             if s['label']:
                 phases.append((f"stop_{s['label']}_end", node.now()))
             print(f"{s['name']}: {node.now() - t0:.2f} s, yaw {math.degrees(dyaw):+.1f} deg, {dist:.2f} m", flush=True)

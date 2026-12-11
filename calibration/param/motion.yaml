@@ -2,7 +2,12 @@
 # 速さは drive/config/<target>.yaml の上限以下にする（実機 v 0.5 m/s・omega 0.5 rad/s、Gazebo v 1.5 m/s・omega 1.0 rad/s。
 # 超えると走る前に止める）。推定の設定は calibrate.yaml。
 #
-# 動き：その場で左に spin_turns 周 → 止まる → 直進 straight_time 秒（片道）→ 止まる
+# 動き：その場で左に spin_turns 周（前後に spin_ramp_time 秒のランプ）→ 止まる → 直進 straight_time 秒（片道。始まりに straight_ramp_time 秒のランプ）→ 止まる
+#   ランプ：旋回の始まりと終わりで omega を u_ref (10s³ − 15s⁴ + 6s⁵)（s = t / spin_ramp_time、終わりは 1 − s）で 0 から・0 へ変える。
+#   最後の周は、走り出してからの向きの変化が spin_turns 周ちょうどで止まるように、終わりのランプを始める時刻を走行中の姿勢から決める
+#   （drive_test.py の heading。倍率は走行中に測り、応答の遅れは drive/config/<target>.yaml の heading_response_time）ので、止まった向きは出発時とほぼ同じ（直進も出発時と同じ向き）。
+#   始まりのランプで回る spin_omega x spin_ramp_time / 2 は最初の周から引く。
+#   ランプは推定に使わない（指令が一定でないので区間が短く、segments.min_len で捨てる）
 # 使い道：
 #   止まる区間   … 旋回と直進を分ける、NDT の roll・pitch（取付。参考。床が水平と仮定）
 #   その場の旋回 … omega の倍率（左回りだけ）、取付の x・y（LiDAR が描く円）、旋回中の omega の残差
@@ -12,5 +17,7 @@ motion:
   stop_time: 5.0        # 止まる時間 [s]（旋回の後と直進の後）
   spin_omega: 0.4       # その場の旋回の角速度 [rad/s]
   spin_turns: 4         # その場で左に回る周回数（1 周ずつの区間にする）
+  spin_ramp_time: 2.0   # 旋回の始まりと終わりのランプの時間 [s]（5 次の多項式で 0 から・0 へ）
   straight_v: 0.4       # 直進の速度 [m/s]
-  straight_time: 20.0   # 直進の時間 [s]（片道。距離 = straight_v x straight_time）
+  straight_time: 20.0   # 直進の時間 [s]（片道。距離 = straight_v x straight_time。始まりのランプを含めてこの距離になるよう定速を短くする）
+  straight_ramp_time: 2.0   # 直進の始まりのランプの時間 [s]（5 次の多項式で 0 から straight_v へ）

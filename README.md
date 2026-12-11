@@ -96,8 +96,11 @@ python3 calibration/motion.py <gazebo|red|blue|white>               # 走る前�
 毎回走って推定する（録画から推定だけをするコマンド `calibrate` は 2026-11-13 にやめた。途中で止めたら推定しないので走り直す）。
 
 - 推定用の動きは 1 つ（drive の動きとは別）。**`param/motion.yaml` の 5 つ**（Gazebo・実機で共通。値は m/s・rad/s・s・周の絶対値で、
-  `drive/config/<target>.yaml` の上限を超えると走る前に止める）：その場で左に `spin_turns` 周（`spin_omega`）→ 止まる `stop_time` 秒 →
-  直進 `straight_v` x `straight_time` 秒（片道）→ 止まる。今の値（0.4 rad/s で 4 周、5 s、0.4 m/s x 20 s）で実機の上限で約 1.5 分。
+  `drive/config/<target>.yaml` の上限を超えると走る前に止める）：その場で左に `spin_turns` 周（`spin_omega`。始まりと終わりの `spin_ramp_time` 秒は 5 次の多項式
+  10s³ − 15s⁴ + 6s⁵ で 0 から・0 へ変える。終わりのランプは、止まった向きが出発時と同じ（全体で `spin_turns` 周ちょうど）になる時刻に
+  走行中の姿勢から決めて始める。drive の区間の `ramp`・`heading`）→ 止まる `stop_time` 秒 →
+  直進 `straight_v` x `straight_time` 秒（片道。始まりの `straight_ramp_time` 秒は同じ 5 次の多項式のランプで、道のりが変わらないよう定速を
+  `straight_ramp_time` / 2 秒短くする）→ 止まる。今の値（0.4 rad/s で 4 周、5 s、0.4 m/s x 20 s）で実機の上限で約 1.5 分。
 - `motion.py` が動きを drive の動きのファイルの形にし、`drive/run_test.sh <target> calibration <bag 名>` に `PROFILES` で渡して走る
   （bag 名を省くと `<target>_calibration_<年月日_時分秒>`）。
 - 推定は `calibrate.py`：`calibrate_noise.py`（R）、`calibrate_mount_scale.py`（倍率・取付）を、target に合わせたトピック・フレーム・倍率・

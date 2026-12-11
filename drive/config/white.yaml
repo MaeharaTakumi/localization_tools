@@ -22,6 +22,8 @@ command: {topic: /Drp5_whill_white/whill_node/cmd_vel, type: twist, rate: 50.0}
 feedback: {type: tf}
 feedback_timeout: 0.5     # 自己位置がこれより古いと止める [s]（推定が止まったとき）
 max_segment_time: 60.0
+heading_response_time: 0.0  # 向きを合わせる終わりのランプ（profiles の heading）の応答の遅れ [s]。止まった向きが heading を
+                            # Δ [rad] だけ越えたら Δ / 角速度 を足す（走り出しで動かなかった分と分けられず、姿勢からは測れない）
 confirm: true             # 走り出す前に計画を表示して確認する
 # 手での操作（ジョイスティック）を検知したら止める。joy_ts の x, y（±100 %）の絶対値がしきい値を超えたら
 joystick: {topic: /Drp5_whill_white/whill_node/joy_ts, threshold: 5.0}
