@@ -13,6 +13,8 @@ command: {topic: /wheelchair/diff_drive_controller/cmd_vel, type: twist_stamped,
 feedback: {topic: /wheelchair/pose, type: pose}
 feedback_timeout: 0.5     # これより古い姿勢しか無いと止める [s]
 max_segment_time: 60.0    # 1 区間の打ち切り [s]
+heading_response_time: 0.0  # 向きを合わせる終わりのランプ（profiles の heading）の応答の遅れ [s]。止まった向きが heading を
+                            # Δ [rad] だけ越えたら Δ / 角速度 を足す（走り出しで動かなかった分と分けられず、姿勢からは測れない）
 confirm: false            # true なら走り出す前に確認する
 joystick: null            # 手での操作を検知して止める（実機だけ）
 

@@ -187,18 +187,18 @@ def command_at(seg, t):
 class HeadingRamp:
     """向きを合わせる終わりのランプ（heading のある ramp: down の区間）の指令.
 
-    w で回り、ランプに入ってから止まるまでに回る角度の見込みが、heading までの残りに届いたら、ramp_time 秒で
-    u_ref (10s³ − 15s⁴ + 6s⁵)（s = 1 − 経過 / ramp_time）で 0 へ下げる。応答が線形なら、見込みは
-      g x w x ramp_time / 2（ランプの指令の積分 x 倍率）+ lag（定速で回る間の遅れの分。止まるまでに取り戻す）。
-    倍率 g と lag は、走り出してからの omega の指令の積分 C と向きの変化 θ の記録（track）から求める：
-      基準 = 指令が w に届いてから HEADING_SETTLE 秒後（応答が落ち着いた定速の始め）、
-      g = (θ − θ_基準) / (C − C_基準)（長い区間の比なので角速度の測り方のばらつきに強い）、
-      lag = g x C_基準 − θ_基準（C_基準 は始まりのランプと落ち着くまでの分だけで小さいので、g の誤差が効きにくい）。
-    lag は車椅子の応答の遅れと姿勢の遅れを含み、g は倍率の誤差を含む。
+    w で回り、ランプに入ってから止まるまでに回る角度の見込み g x |w| x (ramp_time / 2 + response_time) が、heading までの
+    残りに届いたら、ramp_time 秒で u_ref (10s³ − 15s⁴ + 6s⁵)（s = 1 − 経過 / ramp_time）で 0 へ下げる
+    （g x |w| x ramp_time / 2 はランプの指令の積分 x 倍率、g x |w| x response_time は応答の遅れの分で、指令が 0 になった後に回る）。
+    倍率 g は、走り出してからの omega の指令の積分 C と向きの変化 θ の記録（track）から、
+      基準 = 指令が w に届いてから HEADING_SETTLE 秒後（応答が落ち着いた定速の始め）、g = (θ − θ_基準) / (C − C_基準)
+    で求める（長い区間の比なので角速度のばらつきに強く、走り出しで動かなかった分も入らない）。
+    応答の遅れ response_time は姿勢からは分けられない（走り出しで動かなかった分と同じに見える）ので、設定で与える。
     """
 
-    def __init__(self, seg):
+    def __init__(self, seg, response_time):
         self.seg = seg
+        self.response_time = response_time   # 車椅子の応答の遅れ（1 次遅れの時定数 + 姿勢の遅れ）[s]
         self.ref = None     # 基準の (C, θ)
         self.start = None   # ランプを始めた時刻（区間の開始から [s]）
 
@@ -219,8 +219,8 @@ class HeadingRamp:
             _, c_now, th_now, _ = track[-1]
             if self.ref is not None and abs(c_now - self.ref[0]) > 0:
                 g = (th_now - self.ref[1]) / (c_now - self.ref[0])
-                lag = g * self.ref[0] - self.ref[1]
-                excess = g * abs(s['w']) * ramp_time / 2 - (s['end'][1] - th_now - lag) * math.copysign(1.0, s['w'])
+                excess = (g * abs(s['w']) * (ramp_time / 2 + self.response_time)
+                          - (s['end'][1] - th_now) * math.copysign(1.0, s['w']))
                 if excess >= 0:   # 届いた。行き過ぎた分（1 周期の刻みの分）だけランプを早く始めたことにする
                     self.start = t - excess / (g * abs(s['w']))
         if self.start is None:
@@ -230,15 +230,15 @@ class HeadingRamp:
         return k * s['v'], k * s['w'], x >= 1.0
 
 
-def commander(seg):
+def commander(seg, response_time):
     """区間の指令を返す関数を作る.
 
-    入力：seg 区間（resolve の出力）
+    入力：seg 区間（resolve の出力）、response_time 応答の遅れ [s]（config の heading_response_time。heading の区間だけが使う）
     出力：f(t, track) -> (v, omega の指令, 区間が終わったか)。t は区間の開始からの時間 [s]、track は走り出してからの記録
       [(時刻, omega の指令の積分, 向きの変化, 送った omega の指令)]（heading の区間だけが使い、終わりを決める）
     """
     if seg['end'][0] == 'heading':
-        return HeadingRamp(seg)
+        return HeadingRamp(seg, response_time)
     return lambda t, track: (*command_at(seg, t), False)
 
 
@@ -247,7 +247,7 @@ def commander(seg):
 # ---------------------------------------------------------------------------
 
 def simulate(segs, w_scale, dt=0.01):
-    """出発時の姿勢を原点・x 軸前向きとした一輪車モデル（omega は w_scale 倍）。(区間ごとの要約, 軌跡)."""
+    """出発時の姿勢を原点・x 軸前向きとした一輪車モデル（omega は w_scale 倍、遅れなし）。(区間ごとの要約, 軌跡)."""
     x = y = yaw = 0.0
     pts = [(0.0, 0.0)]
     rows = []
@@ -256,7 +256,7 @@ def simulate(segs, w_scale, dt=0.01):
     for s in segs:
         kind, target = s['end']
         t = dyaw = dist = 0.0
-        cmd = commander(s)
+        cmd = commander(s, 0.0)   # 計画のモデルには遅れが無い
         while True:
             track.append((t_all, commanded, yaw, w_cmd))   # yaw は走り出してからの向きの変化
             v, w_cmd, done = cmd(t, track)
@@ -518,7 +518,7 @@ def run(cfg, segs, name, args):
         w_sent, t_sent = 0.0, node.now()   # 最後に送った omega の指令とその時刻
         track = []   # 走り出してからの記録 [(時刻, commanded, turned, w_sent)]（heading の区間が使う）
         for s in segs:
-            cmd = commander(s)
+            cmd = commander(s, float(cfg['heading_response_time']))
             t0 = node.now()
             m0 = _time.monotonic()          # 区間の打ち切りは壁時計でも測る
             last_now, last_now_mono = t0, m0   # 時計（sim time）が止まっていないか

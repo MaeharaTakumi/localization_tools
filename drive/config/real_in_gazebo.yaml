@@ -10,6 +10,8 @@ command: {topic: /wheelchair/diff_drive_controller/cmd_vel, type: twist_stamped,
 feedback: {type: tf}
 feedback_timeout: 0.5
 max_segment_time: 60.0
+heading_response_time: 0.0  # 向きを合わせる終わりのランプ（profiles の heading）の応答の遅れ [s]。止まった向きが heading を
+                            # Δ [rad] だけ越えたら Δ / 角速度 を足す（走り出しで動かなかった分と分けられず、姿勢からは測れない）
 confirm: true
 joystick: {topic: /test/joy_ts, threshold: 5.0}
 record_topics:
