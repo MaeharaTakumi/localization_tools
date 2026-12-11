@@ -26,7 +26,6 @@ stop_<label>_start / _end）。時刻は Gazebo は sim time、実機は ROS の
 """
 import argparse
 import math
-from collections import deque
 import os
 import sys
 
@@ -39,7 +38,8 @@ ROOT = os.path.dirname(HERE)   # localization_tools
 MANUAL = 'manual'   # 速度指令を送らない（手で動かす）。動きのファイルには書かない
 MANUAL_DESCRIPTION = '手で動かして録画（速度指令は送らない。Enter か Ctrl-C で終える。実機用）'
 RAMP_DIRECTIONS = ('up', 'down')   # ランプの区間の向き：up は 0 から指令の値へ、down は指令の値から 0 へ
-OMEGA_WINDOW = 0.5   # 向きを合わせる終わりのランプ（heading）：実際の角速度を姿勢の向きの変化から測る窓 [s]
+HEADING_SETTLE = 2.0   # 向きを合わせる終わりのランプ（heading）：指令が区間の w に届いてから、応答が落ち着いたとみなすまで [s]
+HEADING_CMD_TOL = 1e-3   # 向きを合わせる終わりのランプ：指令が区間の w に届いたとみなす差 [rad/s]
 
 
 def load_yaml(path):
@@ -187,28 +187,42 @@ def command_at(seg, t):
 class HeadingRamp:
     """向きを合わせる終わりのランプ（heading のある ramp: down の区間）の指令.
 
-    w で回り、走り出してからの向きの変化 turned が heading −（実際の角速度 omega x ramp_time / 2 + 遅れの分 lag）に届いたら、
-    ramp_time 秒で u_ref (10s³ − 15s⁴ + 6s⁵)（s = 1 − 経過 / ramp_time）で 0 へ下げる。
-    応答が線形なら、ランプに入ってから止まるまでに回る角度は、指令の積分 x 倍率 g（= omega / w）に、定速で回っている間の
-    遅れの分 lag = g x（走り出してからの指令の積分）− turned を足したもの（車椅子の応答の遅れと姿勢の遅れを含む）。
-    g と lag は走っている間の姿勢から測るので、倍率の誤差・最初のランプや周の誤差も入る。
+    w で回り、ランプに入ってから止まるまでに回る角度の見込みが、heading までの残りに届いたら、ramp_time 秒で
+    u_ref (10s³ − 15s⁴ + 6s⁵)（s = 1 − 経過 / ramp_time）で 0 へ下げる。応答が線形なら、見込みは
+      g x w x ramp_time / 2（ランプの指令の積分 x 倍率）+ lag（定速で回る間の遅れの分。止まるまでに取り戻す）。
+    倍率 g と lag は、走り出してからの omega の指令の積分 C と向きの変化 θ の記録（track）から求める：
+      基準 = 指令が w に届いてから HEADING_SETTLE 秒後（応答が落ち着いた定速の始め）、
+      g = (θ − θ_基準) / (C − C_基準)（長い区間の比なので角速度の測り方のばらつきに強い）、
+      lag = g x C_基準 − θ_基準（C_基準 は始まりのランプと落ち着くまでの分だけで小さいので、g の誤差が効きにくい）。
+    lag は車椅子の応答の遅れと姿勢の遅れを含み、g は倍率の誤差を含む。
     """
 
     def __init__(self, seg):
         self.seg = seg
+        self.ref = None     # 基準の (C, θ)
         self.start = None   # ランプを始めた時刻（区間の開始から [s]）
 
-    def __call__(self, t, turned, omega, commanded):
-        """入力：t 区間の開始からの時間 [s]、turned 走り出してからの向きの変化 [rad]、omega 実際の角速度 [rad/s]、
-              commanded 走り出してからの omega の指令の積分 [rad]
+    def find_ref(self, track):
+        """track から基準（指令が w に届いてから HEADING_SETTLE 秒後の最初の記録）の (C, θ) を探す（無ければ None）."""
+        reached = next((r[0] for r in track if abs(r[3] - self.seg['w']) <= HEADING_CMD_TOL), None)
+        if reached is None:
+            return None
+        return next(((r[1], r[2]) for r in track if r[0] >= reached + HEADING_SETTLE), None)
+
+    def __call__(self, t, track):
+        """入力：t 区間の開始からの時間 [s]、track 走り出してからの記録 [(時刻, C, θ, 送った omega の指令)]
         出力：(v [m/s], omega の指令 [rad/s], 区間が終わったか)
         """
         s, ramp_time = self.seg, self.seg['ramp_time']
-        sign = math.copysign(1.0, s['w'])
         if self.start is None:
-            lag = (omega / s['w']) * commanded - turned   # 遅れの分（回る向きが正）
-            if (s['end'][1] - turned) * sign <= abs(omega) * ramp_time / 2 + lag * sign:
-                self.start = t
+            self.ref = self.ref or self.find_ref(track)
+            _, c_now, th_now, _ = track[-1]
+            if self.ref is not None and abs(c_now - self.ref[0]) > 0:
+                g = (th_now - self.ref[1]) / (c_now - self.ref[0])
+                lag = g * self.ref[0] - self.ref[1]
+                excess = g * abs(s['w']) * ramp_time / 2 - (s['end'][1] - th_now - lag) * math.copysign(1.0, s['w'])
+                if excess >= 0:   # 届いた。行き過ぎた分（1 周期の刻みの分）だけランプを早く始めたことにする
+                    self.start = t - excess / (g * abs(s['w']))
         if self.start is None:
             return s['v'], s['w'], False
         x = (t - self.start) / ramp_time
@@ -220,12 +234,12 @@ def commander(seg):
     """区間の指令を返す関数を作る.
 
     入力：seg 区間（resolve の出力）
-    出力：f(t, turned, omega, commanded) -> (v, omega の指令, 区間が終わったか)。heading の区間だけ turned（走り出してからの
-      向きの変化）・omega（実際の角速度）・commanded（走り出してからの omega の指令の積分）を使い、終わりを決める
+    出力：f(t, track) -> (v, omega の指令, 区間が終わったか)。t は区間の開始からの時間 [s]、track は走り出してからの記録
+      [(時刻, omega の指令の積分, 向きの変化, 送った omega の指令)]（heading の区間だけが使い、終わりを決める）
     """
     if seg['end'][0] == 'heading':
         return HeadingRamp(seg)
-    return lambda t, turned, omega, commanded: (*command_at(seg, t), False)
+    return lambda t, track: (*command_at(seg, t), False)
 
 
 # ---------------------------------------------------------------------------
@@ -237,13 +251,15 @@ def simulate(segs, w_scale, dt=0.01):
     x = y = yaw = 0.0
     pts = [(0.0, 0.0)]
     rows = []
-    w = commanded = 0.0   # 直前の角速度（heading の区間の実際の角速度）、指令の積分
+    t_all = commanded = w_cmd = 0.0   # 走り出してからの時間・omega の指令の積分・直前の omega の指令
+    track = []   # 走り出してからの記録（heading の区間が使う）
     for s in segs:
         kind, target = s['end']
         t = dyaw = dist = 0.0
         cmd = commander(s)
         while True:
-            v, w_cmd, done = cmd(t, yaw, w, commanded)   # yaw は走り出してからの向きの変化
+            track.append((t_all, commanded, yaw, w_cmd))   # yaw は走り出してからの向きの変化
+            v, w_cmd, done = cmd(t, track)
             if done:
                 break
             if kind == 'time' and t >= target - 1e-9:
@@ -256,6 +272,7 @@ def simulate(segs, w_scale, dt=0.01):
                 raise RuntimeError(f'区間 {s["name"]} が終わらない')
             w = w_cmd * w_scale
             commanded += w_cmd * dt
+            t_all += dt
             x += v * dt * math.cos(yaw + 0.5 * w * dt)
             y += v * dt * math.sin(yaw + 0.5 * w * dt)
             yaw += w * dt
@@ -499,7 +516,7 @@ def run(cfg, segs, name, args):
                 raise RuntimeError(f"姿勢（{fb_name}）が {stale():.1f} s 更新されていない")
         turned = commanded = 0.0   # 走り出してからの向きの変化・omega の指令の積分 [rad]（heading の区間が使う）
         w_sent, t_sent = 0.0, node.now()   # 最後に送った omega の指令とその時刻
-        recent = deque()   # 直近 OMEGA_WINDOW 秒の (時刻, turned)。実際の角速度を測る
+        track = []   # 走り出してからの記録 [(時刻, commanded, turned, w_sent)]（heading の区間が使う）
         for s in segs:
             cmd = commander(s)
             t0 = node.now()
@@ -527,14 +544,10 @@ def run(cfg, segs, name, args):
                     turned += d
                     dist += math.hypot(node.pose[0] - prev[0], node.pose[1] - prev[1])
                     prev = node.pose
-                    recent.append((now, turned))
-                    while recent[0][0] < now - OMEGA_WINDOW:
-                        recent.popleft()
-                span = recent[-1][0] - recent[0][0] if recent else 0.0
-                omega = (recent[-1][1] - recent[0][1]) / span if span > 0 else 0.0
                 commanded += w_sent * (now - t_sent)
                 t_sent = now
-                v_cmd, w_cmd, done = cmd(el, turned, omega, commanded)
+                track.append((now, commanded, turned, w_sent))
+                v_cmd, w_cmd, done = cmd(el, track)
                 if done:
                     break
                 if kind == 'time' and el >= target:
