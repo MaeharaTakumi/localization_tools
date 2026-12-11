@@ -33,7 +33,7 @@ def profile(cfg, m):
 
     w, v = frac('spin_omega', 'w_max'), frac('straight_v', 'v_max')
     stop, turns, t_straight = float(m['stop_time']), int(m['spin_turns']), float(m['straight_time'])
-    t_ramp = float(m['spin_ramp_time'])
+    t_ramp, t_ramp_v = float(m['spin_ramp_time']), float(m['straight_ramp_time'])
     ramp_yaw = math.degrees(float(m['spin_omega']) * t_ramp / 2)   # ランプ 1 つで回る角度 [deg]（多項式の 0〜1 の積分は 1/2）
     segs = [{'name': 'left turn ramp up', 'w': w, 'ramp': 'up', 'time': t_ramp}]   # 旋回の始まり：0 から spin_omega へ
     for k in range(turns - 1):   # その場で左に 1 周ずつ（spin5 と同じ名前）。始まりのランプの分を最初の周から引く
@@ -42,11 +42,13 @@ def profile(cfg, m):
     # （直進を出発時と同じ向きにする。drive_test.py の heading）
     segs += [{'name': f'left turn lap {turns} + ramp down', 'w': w, 'ramp': 'down', 'time': t_ramp, 'heading': 360.0 * turns},
              {'stop': stop, 'label': 'spin'},
-             {'name': 'straight', 'v': v, 'time': t_straight},
+             {'name': 'straight ramp up', 'v': v, 'ramp': 'up', 'time': t_ramp_v},   # 直進の始まり：0 から straight_v へ
+             # ランプで進む straight_v x straight_ramp_time / 2 の分だけ定速を短くし、道のりを straight_v x straight_time のままにする
+             {'name': 'straight', 'v': v, 'time': t_straight - t_ramp_v / 2},
              {'stop': stop, 'label': 'end'}]
     desc = (f"パラメータ推定用（calibration/param/motion.yaml）：その場で左に {turns} 周（{m['spin_omega']} rad/s。"
             f"前後に {t_ramp:g} s のランプ）→ "
-            f"止まる → 直進 {m['straight_v']} m/s x {t_straight:g} s = {float(m['straight_v']) * t_straight:.1f} m（片道）→ 止まる")
+            f"止まる → 直進 {m['straight_v']} m/s x {t_straight:g} s（始まりに {t_ramp_v:g} s のランプ） = {float(m['straight_v']) * t_straight:.1f} m（片道）→ 止まる")
     return {'description': desc, 'segments': segs}
 
 
