@@ -7,6 +7,7 @@
 速さは m/s・rad/s の値を drive/config/<target>.yaml の上限に対する割合に直す（上限を超えたら止める）。
 """
 import argparse
+import math
 import os
 import sys
 
@@ -32,13 +33,19 @@ def profile(cfg, m):
 
     w, v = frac('spin_omega', 'w_max'), frac('straight_v', 'v_max')
     stop, turns, t_straight = float(m['stop_time']), int(m['spin_turns']), float(m['straight_time'])
-    segs = []
-    for k in range(turns):   # その場で左に 1 周ずつ（spin5 と同じ名前）
-        segs.append({'name': 'left turn' + (f' lap {k + 1}' if k else ''), 'w': w, 'yaw': 360})
-    segs += [{'stop': stop, 'label': 'spin'},
+    t_ramp = float(m['spin_ramp_time'])
+    ramp_yaw = math.degrees(float(m['spin_omega']) * t_ramp / 2)   # ランプ 1 つで回る角度 [deg]（多項式の 0〜1 の積分は 1/2）
+    segs = [{'name': 'left turn ramp up', 'w': w, 'ramp': 'up', 'time': t_ramp}]   # 旋回の始まり：0 から spin_omega へ
+    for k in range(turns - 1):   # その場で左に 1 周ずつ（spin5 と同じ名前）。始まりのランプの分を最初の周から引く
+        segs.append({'name': 'left turn' + (f' lap {k + 1}' if k else ''), 'w': w, 'yaw': 360.0 - (ramp_yaw if k == 0 else 0.0)})
+    # 最後の周：走り出してからの向きの変化が spin_turns 周ちょうどで止まるよう、実際の角速度からランプを始める時刻を決めて 0 へ
+    # （直進を出発時と同じ向きにする。drive_test.py の heading）
+    segs += [{'name': f'left turn lap {turns} + ramp down', 'w': w, 'ramp': 'down', 'time': t_ramp, 'heading': 360.0 * turns},
+             {'stop': stop, 'label': 'spin'},
              {'name': 'straight', 'v': v, 'time': t_straight},
              {'stop': stop, 'label': 'end'}]
-    desc = (f"パラメータ推定用（calibration/param/motion.yaml）：その場で左に {turns} 周（{m['spin_omega']} rad/s）→ "
+    desc = (f"パラメータ推定用（calibration/param/motion.yaml）：その場で左に {turns} 周（{m['spin_omega']} rad/s。"
+            f"前後に {t_ramp:g} s のランプ）→ "
             f"止まる → 直進 {m['straight_v']} m/s x {t_straight:g} s = {float(m['straight_v']) * t_straight:.1f} m（片道）→ 止まる")
     return {'description': desc, 'segments': segs}
 
