@@ -5,7 +5,7 @@
 # 動き：その場で左に spin_turns 周（前後に spin_ramp_time 秒のランプ）→ 止まる → 直進 straight_time 秒（片道）→ 止まる
 #   ランプ：旋回の始まりと終わりで omega を u_ref (10s³ − 15s⁴ + 6s⁵)（s = t / spin_ramp_time、終わりは 1 − s）で 0 から・0 へ変える。
 #   最後の周は、走り出してからの向きの変化が spin_turns 周ちょうどで止まるように、終わりのランプを始める時刻を走行中の姿勢から決める
-#   （drive_test.py の heading。実際の角速度と応答の遅れを測る）ので、止まった向きは出発時とほぼ同じ（直進も出発時と同じ向き）。
+#   （drive_test.py の heading。倍率は走行中に測り、応答の遅れは drive/config/<target>.yaml の heading_response_time）ので、止まった向きは出発時とほぼ同じ（直進も出発時と同じ向き）。
 #   始まりのランプで回る spin_omega x spin_ramp_time / 2 は最初の周から引く。
 #   ランプは推定に使わない（指令が一定でないので区間が短く、segments.min_len で捨てる）
 # 使い道：

@@ -11,7 +11,7 @@
 # ramp: up / down（終わりが time の区間だけ）：time の間、v・w を u_ref (10s³ − 15s⁴ + 6s⁵)（s = t / time、down は 1 − s）で
 #   0 から指令の値へ（up）・指令の値から 0 へ（down）変える。ランプの間に進む・回る量は指令の値 x time / 2
 #   heading [deg]（ramp: down だけ。符号は w と同じ）：w で回り続け、走り出してからの向きの変化の合計が heading で止まる時刻に
-#     ランプを始める（実際の角速度と、定速で回る間の遅れ（倍率 x 指令の積分 − 向きの変化）を姿勢から測って決める）
+#     ランプを始める（倍率は姿勢から測り、応答の遅れは config/<target>.yaml の heading_response_time）
 # repeat: n と segments で繰り返す（name・label の {i} は 0 から n-1）
 #
 # 出発地点を基準に前 10 m・後ろ 1 m・左右 2 m に収まるように、距離・角度・半径で形を決めている。
